@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.cedrinoalessio-jpg/mcp-stdio-dupes",
+  "description": "Finds duplicate and orphaned MCP stdio servers and the RAM they waste; never kills anything.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/cedrinoalessio-jpg/mcp-stdio-dupes",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mcp-stdio-dupes",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
