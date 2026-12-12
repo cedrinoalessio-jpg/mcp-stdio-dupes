@@ -131,8 +131,10 @@ def _nome_da_token(token: str) -> tuple[str, str]:
 
 
 def _parti_cmd(resto: list[str]) -> list[str]:
-    """Argomenti di cmd spezzati in parole: cmd /d /s /c "npx -y @x/y" -> /d /s /c npx -y @x/y."""
-    return " ".join(resto).replace('"', " ").split()
+    """Argomenti di cmd spezzati in parole: cmd /d /s /c "npx -y @x/y" -> /d /s /c npx -y @x/y.
+    Toglie i ^ di escape di cmd (npx ^-y^ ^@x/y^ -> npx -y @x/y; ^^ -> ^)."""
+    testo = re.sub(r"\^(.?)", r"\1", " ".join(resto))
+    return testo.replace('"', " ").split()
 
 
 def _espandi_cmd(cmdline: list[str]) -> list[str]:
@@ -215,14 +217,19 @@ def _nome_mcp(nome: str) -> bool:
     return ultimo.startswith("mcp") or ultimo.endswith("mcp") or n.startswith("mcp")
 
 
-def _sembra_mcp(nome: str, cmdline: list[str]) -> bool:
-    """Conta solo il nome dell'eseguibile o del primo argomento non-opzione dopo il lanciatore."""
-    if not cmdline:
-        return False
-    if (nome or "").lower().removesuffix(".exe") in CLIENT_NOTI or _nome_eseguibile(cmdline[0]) in CLIENT_NOTI:
+def _e_client(nome: str, cmdline: list[str]) -> bool:
+    return (nome or "").lower().removesuffix(".exe") in CLIENT_NOTI or _nome_eseguibile(cmdline[0]) in CLIENT_NOTI
+
+
+def _sembra_mcp(nome: str, cmdline: list[str], firme: list[list[str]] = ()) -> bool:
+    """Conta solo il nome dell'eseguibile o del primo argomento non-opzione dopo il lanciatore,
+    oppure la corrispondenza con una voce delle config dei client (firme)."""
+    if not cmdline or _e_client(nome, cmdline):
         return False
     n = _nome_server(cmdline)
-    return n is not None and _nome_mcp(n)
+    if n is not None and _nome_mcp(n):
+        return True
+    return any(_corrisponde(f, cmdline) for f in firme)
 
 
 def _e_intermedio(p: dict) -> bool:
@@ -532,7 +539,8 @@ def _contesto(p: dict) -> tuple[str | None, str | None]:
 def _server(tutti: list[dict] | None = None) -> tuple[list[dict], dict[int, dict]]:
     tutti = _tutti_processi() if tutti is None else tutti
     per_pid = {p["pid"]: p for p in tutti}
-    server = [p for p in tutti if _sembra_mcp(p["nome"], p["cmdline"])]
+    firme = _firme_config()
+    server = [p for p in tutti if _sembra_mcp(p["nome"], p["cmdline"], firme)]
     for p in server:
         if "mb" not in p:
             p["mb"], p["misura"], p["non_misurati"] = _ram(p["pid"])
@@ -926,6 +934,34 @@ def _leggi_file(client: str, percorso: Path, etichetta: str, problemi: list[str]
     return out
 
 
+def _fonti(client: str) -> list[tuple[str, Path]]:
+    """(etichetta, percorso) dei file di config letti per il client."""
+    if client == "codex":
+        return [("Codex", _percorso_config("codex"))]
+    fonti = [("Claude Code", _percorso_config("claude"))]
+    return fonti + [("Claude Desktop", p) for p in _percorsi_claude_desktop()]
+
+
+def _firme_config() -> list[list[str]]:
+    """[comando, *argomenti] delle voci stdio di tutte le config lette (claude e codex), per
+    riconoscere i server senza 'mcp' nel nome. Solo voci con un file o un pacchetto (una voce
+    'python' senza argomenti non deve far sembrare server ogni python). Mai eccezioni."""
+    firme: list[list[str]] = []
+    for client in ("claude", "codex"):
+        try:
+            fonti = _fonti(client)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        for etichetta, percorso in fonti:
+            if not _e_file(percorso):
+                continue
+            for voce in _leggi_file(client, percorso, etichetta, [], []):
+                f = voce["firma"]
+                if f not in firme and _nome_server(f) is not None:
+                    firme.append(f)
+    return firme
+
+
 def _e_file(percorso: Path) -> bool:
     """Path.is_file() senza eccezioni (PermissionError e altri OSError = non leggibile)."""
     try:
@@ -962,19 +998,99 @@ def _norm_comando(token: str, intero: bool) -> str:
     return os.path.splitext(_base(t))[0]
 
 
+def _non_opzione(toks: list[str], i: int, con_valore: set[str]) -> int:
+    """Indice del primo token non-opzione da i in poi (saltando i valori delle opzioni note)."""
+    while i < len(toks):
+        t = toks[i]
+        if t.startswith("-"):
+            i += 2 if t in con_valore else 1
+            continue
+        return i
+    return len(toks)
+
+
+def _forma_pacchetto(cmdline: list[str]) -> list[str] | None:
+    """[lanciatore, pacchetto, *argomenti] per le catene npx e uvx, altrimenti None.
+
+    npx: npx, npm exec/x, node npx-cli.js, node npm-cli.js exec/x e il node del pacchetto nella
+    cache di npx (.../_npx/<hash>/node_modules/<pacchetto>/...). uvx: uvx, uv tool run, uv tool uvx.
+    Davanti possono esserci cmd /c (anche con i ^ di escape). Le opzioni del lanciatore non contano;
+    il pacchetto è senza versione (@latest, @1.2.3, ==0.1.0) ma con lo scope."""
+    toks = _espandi_cmd([t.strip("\"'") for t in cmdline])
+    i = 0
+    tipo = None
+    while i < len(toks) and tipo is None:
+        fam = _famiglia(_nome_eseguibile(toks[i]))
+        if fam == "cmd":
+            i += 1
+            while i < len(toks) and re.fullmatch(r"/[a-zA-Z]", toks[i]):
+                i += 1
+            continue
+        if fam in ("npx", "uvx"):
+            tipo, i = fam, i + 1
+        elif fam == "npm":
+            j = _non_opzione(toks, i + 1, set())
+            if j >= len(toks) or toks[j].lower() not in ("exec", "x"):
+                return None
+            tipo, i = "npx", j + 1
+        elif fam == "uv":
+            j = _non_opzione(toks, i + 1, UV_CON_VALORE)
+            k = _non_opzione(toks, j + 1, UV_CON_VALORE)
+            if k >= len(toks) or toks[j].lower() != "tool" or toks[k].lower() not in ("run", "uvx"):
+                return None
+            tipo, i = "uvx", k + 1
+        elif fam == "node":
+            j = _non_opzione(toks, i + 1, OPZIONI_CON_VALORE["node"])
+            if j >= len(toks):
+                return None
+            script = toks[j]
+            cli = CLI_NODE.get(_base(script))
+            if cli == "npx":
+                tipo, i = "npx", j + 1
+            elif cli == "npm":
+                k = _non_opzione(toks, j + 1, set())
+                if k >= len(toks) or toks[k].lower() not in ("exec", "x"):
+                    return None
+                tipo, i = "npx", k + 1
+            elif "/_npx/" in script.replace("\\", "/").lower() and "node_modules" in script.lower():
+                pacchetto, _ = _nome_da_token(script)
+                return ["npx", pacchetto] + toks[j + 1:]
+            else:
+                return None
+        else:
+            return None
+    if tipo is None:
+        return None
+    con_valore = OPZIONI_CON_VALORE[tipo]
+    j = _non_opzione(toks, i, con_valore)
+    if j >= len(toks):
+        return None
+    return [tipo, _senza_versione(toks[j].lower())] + toks[j + 1:]
+
+
+def _sottosequenza(cercati: list[str], toks: list[str]) -> bool:
+    i = 0
+    for t in toks:
+        if i < len(cercati) and t == cercati[i]:
+            i += 1
+    return i == len(cercati)
+
+
 def _corrisponde(firma: list[str], cmdline: list[str]) -> bool:
     """Il processo corrisponde se contiene, in ordine, il comando e gli argomenti della config.
-    Dopo cmd /c (o /d /s /c) il testo è spezzato in parole, come fa _candidato."""
+    Dopo cmd /c (o /d /s /c) il testo è spezzato in parole, come fa _candidato. Per npx e uvx si
+    confrontano lanciatore, pacchetto (senza versione) e argomenti del server, su tutta la catena
+    (cmd -> npx -> node del pacchetto)."""
+    forma = _forma_pacchetto(firma)
+    if forma is not None:
+        processo = _forma_pacchetto(cmdline)
+        if processo is None or processo[:2] != forma[:2]:
+            return False
+        return _sottosequenza([_norm(a) for a in forma[2:]], [_norm(t) for t in processo[2:]])
     cmdline = _espandi_cmd(cmdline)
     if not cmdline:
         return False
-    toks = [_norm(t) for t in cmdline]
-    argomenti = [_norm(a) for a in firma[1:]]
-    i = 0
-    for t in toks:
-        if i < len(argomenti) and t == argomenti[i]:
-            i += 1
-    if i < len(argomenti):
+    if not _sottosequenza([_norm(a) for a in firma[1:]], [_norm(t) for t in cmdline]):
         return False
     intero = _e_percorso(firma[0].strip("\"'"))
     comando = _norm_comando(firma[0], intero)
@@ -995,12 +1111,10 @@ def confronta_config(client: str = "claude") -> dict:
     client = (client or "").strip().lower()
     if client not in ("claude", "codex"):
         return {"errore": f"Client '{client}' is not supported: use 'claude' or 'codex'."}
+    fonti = _fonti(client)
     if client == "codex":
-        fonti = [("Codex", _percorso_config("codex"))]
         variabili = "MCP_STDIO_DUPES_CODEX_CONFIG"
     else:
-        fonti = [("Claude Code", _percorso_config("claude"))]
-        fonti += [("Claude Desktop", p) for p in _percorsi_claude_desktop()]
         variabili = "MCP_STDIO_DUPES_CLAUDE_CONFIG or MCP_STDIO_DUPES_CLAUDE_DESKTOP_CONFIG"
     esistenti = [(e, p) for e, p in fonti if _e_file(p)]
     if not esistenti:

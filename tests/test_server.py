@@ -984,3 +984,173 @@ def test_testi_restituiti_in_inglese(monkeypatch, tmp_path):
                           r"approssimata|parziale|impossibile|leggere|riavvia)\b", re.I)
     for t in testi:
         assert not italiane.search(t), t
+
+
+# ---------------------------------------------------------------- 0.1.1: npx/uvx e server senza "mcp"
+
+PKG = "@mobilenext/mobile-mcp@latest"
+FIRMA_NPX = ["npx", "-y", PKG]
+
+
+def _npx_cli():
+    return _unita() + r"\Program Files\nodejs\node_modules\npm\bin\npx-cli.js"
+
+
+def _npm_cli():
+    return _unita() + r"\Program Files\nodejs\node_modules\npm\bin\npm-cli.js"
+
+
+def _node():
+    return _unita() + r"\Program Files\nodejs\node.exe"
+
+
+def _pacchetto_npx():
+    return (_unita() + r"\cache\npm-cache\_npx\0a1b2c\node_modules\@mobilenext\mobile-mcp"
+            r"\lib\index.js")
+
+
+def _catena_npx(base=100, padre=10):
+    return [
+        proc(base, padre, "cmd.exe", mb=2, avvio=5.0,
+             cmdline=["cmd.exe", "/d", "/s", "/c", "npx ^-y^ ^" + PKG + "^"]),
+        proc(base + 1, base, "node.exe", mb=40, avvio=6.0, cmdline=[_node(), _npx_cli(), "-y", PKG]),
+        proc(base + 2, base + 1, "node.exe", mb=80, avvio=7.0, cmdline=["node", _pacchetto_npx()]),
+    ]
+
+
+@pytest.mark.parametrize("cmdline", [
+    ["cmd.exe", "/d", "/s", "/c", "npx ^-y^ ^@mobilenext/mobile-mcp@latest^"],
+    ["cmd.exe", "/d", "/s", "/c", "npx", "^-y^", "^@mobilenext/mobile-mcp@latest^"],
+])
+def test_cmd_toglie_i_caret(cmdline):
+    assert server._corrisponde(FIRMA_NPX, cmdline)
+    assert server._nome_server(cmdline) == "@mobilenext/mobile-mcp"
+    assert not server._corrisponde(["npx", "-y", "@mobilenext/altro"], cmdline)
+
+
+def test_node_npx_cli_e_npx():
+    assert server._corrisponde(FIRMA_NPX, [_node(), _npx_cli(), "-y", PKG])
+    assert server._corrisponde(FIRMA_NPX, ['"' + _node() + '"', '"' + _npx_cli() + '"', '"-y"', '"' + PKG + '"'])
+
+
+@pytest.mark.parametrize("cmdline", [
+    ["npm", "exec", "-y", PKG],
+    ["npm", "x", "--yes", PKG],
+    [_node(), _npm_cli(), "exec", "-y", PKG],
+])
+def test_npm_exec_e_npx(cmdline):
+    assert server._corrisponde(FIRMA_NPX, cmdline)
+
+
+def test_node_del_pacchetto_nella_cache_npx():
+    assert server._corrisponde(FIRMA_NPX, ["node", _pacchetto_npx()])
+    # fuori dalla cache di npx un node del pacchetto non è "npx pacchetto"
+    assert not server._corrisponde(FIRMA_NPX, ["node", MODULI + r"\@mobilenext\mobile-mcp\lib\index.js"])
+
+
+def test_pacchetto_senza_versione_con_scope():
+    proc_cmd = ["npx", "-y", "@mobilenext/mobile-mcp@1.2.3"]
+    assert server._corrisponde(FIRMA_NPX, proc_cmd)
+    assert server._corrisponde(["npx", "@mobilenext/mobile-mcp"], proc_cmd)
+    assert not server._corrisponde(["npx", "-y", "@altro/mobile-mcp@latest"], proc_cmd)
+    assert not server._corrisponde(["npx", "-y", "mobile-mcp"], proc_cmd)
+    assert server._corrisponde(["npx", "-y", "pkg-x@latest"], ["npx", "pkg-x@2.0.0"])
+
+
+def test_argomenti_del_server_contano_ancora():
+    assert server._corrisponde(["npx", "-y", "pkg-x", "--porta", "1"], ["npx", "pkg-x@1", "--porta", "1"])
+    assert not server._corrisponde(["npx", "-y", "pkg-x", "--porta", "1"], ["npx", "pkg-x", "--porta", "2"])
+
+
+def test_confronta_config_catena_npx_una_copia(monkeypatch, tmp_path):
+    lista = [proc(10, 2, "claude", avvio=1.0)] + _catena_npx()
+    usa(monkeypatch, lista, windows=True)
+    f = tmp_path / ".claude.json"
+    f.write_text(json.dumps({"mcpServers": {"mobile": {"command": "npx", "args": ["-y", PKG]}}}),
+                 encoding="utf-8")
+    monkeypatch.setenv("MCP_STDIO_DUPES_CLAUDE_CONFIG", str(f))
+    s = confronta_config(client="claude")["server"][0]
+    assert s["copie_attive"] == 1 and s["pid"] == [100] and not s["duplicato"]
+    assert s["client"] == [{"pid": 10, "nome": "claude", "copie": 1}]
+
+
+def test_confronta_config_due_catene_npx_duplicato(monkeypatch, tmp_path):
+    lista = [proc(10, 2, "claude", avvio=1.0)] + _catena_npx(100) + _catena_npx(200)
+    usa(monkeypatch, lista, windows=True)
+    f = tmp_path / ".claude.json"
+    f.write_text(json.dumps({"mcpServers": {"mobile": {"command": "npx", "args": ["-y", PKG]}}}),
+                 encoding="utf-8")
+    monkeypatch.setenv("MCP_STDIO_DUPES_CLAUDE_CONFIG", str(f))
+    s = confronta_config(client="claude")["server"][0]
+    assert s["copie_attive"] == 2 and s["pid"] == [100, 200] and s["duplicato"]
+
+
+@pytest.mark.parametrize("cmdline", [
+    ["uvx", "--from", "video-spec-check==0.1.0", "video-spec-check"],
+    ["uvx", "video-spec-check@0.1.0"],
+    ["uv", "tool", "run", "video-spec-check"],
+    ["uv", "tool", "uvx", "video-spec-check"],
+    ["cmd", "/c", "uvx", "video-spec-check"],
+])
+def test_uvx_corrisponde(cmdline):
+    assert server._corrisponde(["uvx", "video-spec-check"], cmdline)
+    assert not server._corrisponde(["uvx", "elicitation-probe"], cmdline)
+    assert not server._corrisponde(["uvx", "video-spec-check"], ["uv", "run", "video-spec-check"])
+
+
+def _config_uvx(monkeypatch, tmp_path):
+    f = tmp_path / "config.toml"
+    f.write_text('[mcp_servers.video]\ncommand = "uvx"\nargs = ["video-spec-check"]\n'
+                 '[mcp_servers.probe]\ncommand = "uvx"\nargs = ["elicitation-probe"]\n'
+                 '[mcp_servers.py]\ncommand = "python"\n', encoding="utf-8")
+    monkeypatch.setenv("MCP_STDIO_DUPES_CODEX_CONFIG", str(f))
+
+
+SENZA_MCP = [
+    proc(10, 2, "claude"),
+    proc(11, 10, "uvx video-spec-check", mb=30, avvio=5.0),
+    proc(12, 10, "uvx video-spec-check", mb=20, avvio=6.0),
+    proc(13, 999, "uvx --from elicitation-probe==0.2.0 elicitation-probe", mb=15, avvio=7.0),
+    proc(14, 10, "python worker.py", mb=100, avvio=8.0),
+]
+
+
+def test_elenca_server_senza_mcp_nel_nome(monkeypatch, tmp_path):
+    usa(monkeypatch, SENZA_MCP)
+    assert elenca_server()["server"] == []          # senza config: come prima
+    _config_uvx(monkeypatch, tmp_path)
+    # la voce "python" senza file non rende server ogni python
+    assert {s["pid"] for s in elenca_server()["server"]} == {11, 12, 13}
+
+
+def test_trova_duplicati_senza_mcp_nel_nome(monkeypatch, tmp_path):
+    usa(monkeypatch, SENZA_MCP)
+    assert trova_duplicati()["gruppi"] == []
+    _config_uvx(monkeypatch, tmp_path)
+    g = trova_duplicati()["gruppi"]
+    assert len(g) == 1 and [c["pid"] for c in g[0]["copie"]] == [11, 12] and g[0]["mb_in_piu"] == 20
+
+
+def test_trova_orfani_senza_mcp_nel_nome(monkeypatch, tmp_path):
+    usa(monkeypatch, SENZA_MCP)
+    assert trova_orfani()["orfani"] == []
+    _config_uvx(monkeypatch, tmp_path)
+    o = trova_orfani()["orfani"]
+    assert [x["pid"] for x in o] == [13] and "comando_proposto" in o[0]
+
+
+def test_riconoscimento_da_config_claude(monkeypatch, tmp_path):
+    usa(monkeypatch, SENZA_MCP)
+    f = tmp_path / ".claude.json"
+    f.write_text(json.dumps({"projects": {"/p": {"mcpServers": {
+        "probe": {"command": "uvx", "args": ["elicitation-probe"]}}}}}), encoding="utf-8")
+    monkeypatch.setenv("MCP_STDIO_DUPES_CLAUDE_CONFIG", str(f))
+    assert {s["pid"] for s in elenca_server()["server"]} == {13}
+    s = confronta_config(client="claude")["server"][0]
+    assert s["copie_attive"] == 1 and s["copie_orfane"] == 1
+
+
+def test_readme_tre_vie_di_riconoscimento():
+    testo = (RADICE / "README.md").read_text(encoding="utf-8")
+    assert "MCP_STDIO_DUPES_EXTRA" in testo and "three ways" in testo
+    assert "npx-cli.js" in testo and "uv tool run" in testo and "^" in testo
